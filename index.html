@@ -91,6 +91,7 @@
   .kodawari{flex-basis:100%;text-align:center;font-size:13px;color:var(--sub)}
   .kodawari summary{cursor:pointer}
   .kodawari .controls{margin-top:10px}
+  #battleTheme{background:var(--bg2);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-family:var(--sans);font-size:13px;width:190px}
   select{background:var(--bg2);color:var(--ink);border:1px solid var(--line);border-radius:8px;
          padding:7px 10px;font-family:var(--sans);font-size:13px}
   .btn{border:none;border-radius:999px;padding:14px 30px;font-size:16px;font-weight:800;cursor:pointer;
@@ -151,14 +152,31 @@
     <div class="grid" id="roster"></div>
     <p class="hint" id="selHint">上から2体を選ぶと対戦成立。1体目が <span style="color:var(--red)">赤コーナー</span>、2体目が <span style="color:var(--blue)">青コーナー</span>。</p>
     <div class="controls">
+      <label class="opt">つくり方
+        <select id="engine"><option value="template" selected>蔵出し（すぐ出る）</option><option value="claude">しぼりたて（お題で）</option></select>
+      </label>
+      <label class="opt" id="themeOpt" style="display:none;">お題
+        <input type="text" id="battleTheme" list="themeList" placeholder="例：赤 vs 白" autocomplete="off" maxlength="30">
+        <datalist id="themeList">
+          <option value="赤 vs 白"></option>
+          <option value="主役は誰だ"></option>
+          <option value="涼しい産地 vs 暖かい産地"></option>
+          <option value="ブレンド vs 単一品種"></option>
+          <option value="ボルドー vs ブルゴーニュ"></option>
+          <option value="若手 vs ベテラン"></option>
+        </datalist>
+      </label>
       <button class="btn btn-main" id="go" disabled>▶ バトル開始</button>
       <details class="kodawari"><summary>こだわり</summary>
         <div class="controls">
           <label class="opt">長さ
             <select id="bars"><option value="2">最短</option><option value="4">短い</option><option value="8" selected>ふつう</option><option value="12">長い</option></select>
           </label>
-          <label class="opt">韻の踏み方
+          <label class="opt" id="modeOpt">韻の踏み方
             <select id="mode"><option value="solo" selected>自分の韻</option><option value="cross">相手に返す</option></select>
+          </label>
+          <label class="opt" id="styleOpt" style="display:none;">締め方
+            <select id="battleStyle"><option value="standard" selected>認め合う</option><option value="savage">煽りきる</option></select>
           </label>
           <label class="opt">音
             <select id="beatSel"><option value="off" selected>なし</option><option value="boombap">ブンバップ</option><option value="lofi">ローファイ</option><option value="trap">トラップ</option><option value="funk">ファンク</option></select>
@@ -198,7 +216,7 @@
 /* =========================================================
    ワインラップバトル（蔵出し＝名勝負ミックスだけ）
    docs/wine_corpus.jsonl のバトルを2行組に切り、同じ相手・同じ韻の2行組を別のバトルから繋いで1バースにする。
-   組み替えの規則は醸造ラップバトル（../brew-rap-battle/index.html）の名勝負ミックスと同じ。検証は node mix_test.js
+   組み替えの規則は醸造ラップバトル（../jozo/index.html）の名勝負ミックスと同じ。検証は node mix_test.js
    ========================================================= */
 
 function rng(seed){let s=seed>>>0||1;return ()=>{s^=s<<13;s^=s>>>17;s^=s<<5;return((s>>>0)%100000)/100000;};}
@@ -425,16 +443,125 @@ function faceIc(id, emoji, size){
   return `<img class="ficon" src="img/faces/${id}.png" alt="" width="${size}" height="${size}" onerror="this.nextSibling.className='';this.remove()"><span class="ficon-alt">${emoji}</span>`;
 }
 
+// ---- しぼりたて（お題で）：醸造ラップバトルと同じ中継（Cloudflare Worker）に genre を付けて送る（2026-12-03〜）----
+//   中継が Claude で生成・韻の検査・1回の作り直しまで済ませ、{verses, flavor, meta} を返す。
+//   予算（日・月）とIPごとの回数は醸造・ワイン・焼酎・調味料の4作で分け合う。断られたら（429）蔵出しに戻す
+const LIVE_API_URL = 'https://brew-rap-live.sakenote.workers.dev';
+const LIVE_GENRE = 'wine';
+const LIVE_TIMEOUT_MS = 200000;   // 中継側の作り直し（最大約185秒）まで待つ
+const THEME_KEY = 'wine_rap_theme';   // github.io は同じ持ち主のページで保存場所を共有するので、作ごとに別の名前にする
+const engineSel = document.getElementById('engine');
+// 生成中は開始・もう一本・攻守交代を止め、連打による多重生成を防ぐ
+let _generating = false;
+function setGenerating(on){
+  _generating = on;
+  const g = document.getElementById('go');
+  if(g) g.disabled = on || selected.length !== 2;
+  ['regen','swap'].forEach(id => { const b = document.getElementById(id); if(b) b.disabled = on; });
+}
+async function withTimeout(fn, ms){
+  const ctl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, ms);
+  try{ return await fn(ctl.signal); }
+  catch(e){
+    if(timedOut){ const t = new Error('時間がかかりすぎました。もう一度押してください'); t.timeout = true; throw t; }
+    throw e;
+  }
+  finally{ clearTimeout(timer); }
+}
+function currentTheme(){ const t=document.getElementById('battleTheme'); return t ? String(t.value||'').trim() : ''; }
+function aiLoading(text){
+  showStage(`<div class="cheer" style="animation-delay:0s; font-size:16px; color:var(--acc);">${text}</div>`);
+}
+// 中継の {verses:[{characterId, characterName, displayRhyme, lines}], flavor} を描く（出力はHTMLとして解釈せず textContent で入れ、韻の <span class="rhyme"> だけ要素に組み直す）
+function drawAiBattle(data, aId){
+  const mk = (tag, cls, text) => { const e = document.createElement(tag); if(cls) e.className = cls; if(text != null) e.textContent = text; return e; };
+  const fillRhymeLine = (parent, line) => {
+    const re = /<span class="rhyme">([^<]*)<\/span>/g; const str = String(line); let last = 0, m;
+    while((m = re.exec(str))){
+      if(m.index > last) parent.appendChild(document.createTextNode(str.slice(last, m.index)));
+      parent.appendChild(mk('span', 'rhyme', m[1])); last = re.lastIndex;
+    }
+    if(last < str.length) parent.appendChild(document.createTextNode(str.slice(last)));
+  };
+  battle.innerHTML = "";
+  let delay = 0;
+  (data.verses || []).forEach((v) => {
+    const side = v.characterId === aId ? 'a' : 'b';
+    const char = FIGHTERS[v.characterId] || { emoji: "🎤", name: v.characterName };
+    const verse = mk('div', `verse ${side}`); verse.style.animationDelay = `${delay}s`;
+    const head = mk('div', 'head');
+    const em = mk('span', 'em'); em.innerHTML = faceIc(v.characterId, char.emoji, 34);  // char.emoji は固定値（FIGHTERS か 🎤）
+    head.append(em, document.createTextNode(char.name || ''), mk('span', 'rk', `韻:-${v.displayRhyme || ''}`));
+    const barsEl = mk('div', 'bars');
+    (v.lines || []).forEach((l, i) => { if(i) barsEl.appendChild(document.createTextNode("\n")); fillRhymeLine(barsEl, l); });
+    verse.append(head, barsEl);
+    battle.appendChild(verse);
+    delay += 0.15;
+  });
+  battle.appendChild(mk('div', 'drop', '🎤 …mic drop.'));
+  if(data.flavor) battle.appendChild(mk('div', 'cheer', `今宵の一杯は「${data.flavor}」で乾杯`));
+}
+function aiError(message, backToMix){
+  if(backToMix){ engineSel.value = 'template'; applyEngine(); }
+  battle.innerHTML = `<div class="cheer" style="animation-delay:0s; color:var(--red);">
+      <span class="errmsg"></span><br>
+      <button class="btn btn-ghost" id="backToMix" style="margin-top: 10px;">蔵出しで遊ぶ</button>
+    </div>`;
+  const em = battle.querySelector('.errmsg'); if(em) em.textContent = message;
+  const bk = battle.querySelector('#backToMix'); if(bk) bk.onclick = () => { engineSel.value = 'template'; applyEngine(); renderBattle(); };
+}
+async function renderBattleClaude(aId, bId, bars){
+  if (!(bars >= 4)) bars = 8;   // 「最短」(2)は蔵出し専用。中継には送らない
+  aiLoading(`韻を練っています…<br><span style="font-size:12px; color:var(--sub);">（1〜2分）</span>`);
+  const style = (document.getElementById('battleStyle')||{}).value || 'standard';
+  const theme = currentTheme();
+  try {
+    const res = await withTimeout((signal) => fetch(LIVE_API_URL, {
+      signal, method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ genre: LIVE_GENRE, aId, bId, bars, style, theme })
+    }), LIVE_TIMEOUT_MS);
+    const j = await res.json().catch(() => ({}));
+    if (res.status === 429) { aiError(j.message || '今日の分は終わりました', true); return; }
+    if (!res.ok) throw new Error(j.message || `うまくつながりませんでした（${res.status}）`);
+    if (!j.verses || !j.verses.length) throw new Error('うまく書けませんでした。もう一度押してください');
+    drawAiBattle(j, aId);   // meta.ok:false（2回とも韻が外れた）でもそのまま出す
+  } catch (error) {
+    console.error(error);
+    const msg = error.timeout ? '時間がかかりすぎました。もう一度押してください'
+      : (error instanceof TypeError ? 'つながりませんでした。通信を確かめてもう一度押してください' : error.message);
+    aiError(msg, false);
+  }
+}
+// つくり方の切り替え：お題・締め方はしぼりたて専用、韻の踏み方は蔵出し専用。長さ「最短」は蔵出し専用（しぼりたてでは選べず「ふつう」に戻す）
+function applyEngine(){
+  const live = engineSel && engineSel.value === 'claude';
+  const show = (id, on) => { const e = document.getElementById(id); if(e) e.style.display = on ? 'flex' : 'none'; };
+  show('themeOpt', live); show('styleOpt', live); show('modeOpt', !live);
+  const shortest = barsSel.querySelector && barsSel.querySelector('option[value="2"]');
+  if (shortest) { shortest.disabled = shortest.hidden = live; }
+  if (live && barsSel.value === '2') barsSel.value = '8';
+}
+
 async function renderBattle(){
-  if(selected.length!==2) return;
+  if(selected.length!==2 || _generating) return;
   const [aId,bId] = selected;
-  const bars = parseInt(barsSel.value,10);
+  let bars = parseInt(barsSel.value,10);
+  if (bars < 4 && engineSel.value === 'claude') { bars = 8; barsSel.value = '8'; }   // 「最短」は蔵出し専用
   const half = bars === 2;   // 最短＝1往復・1バース2行
   const seed = (Date.now() ^ (bars*7)) >>> 0;
   const a = FIGHTERS[aId], b = FIGHTERS[bId];
   nameA.textContent = a.name; nameA.insertAdjacentHTML('afterbegin', faceIc(aId, a.emoji, 48));
   nameB.textContent = b.name; nameB.insertAdjacentHTML('afterbegin', faceIc(bId, b.emoji, 48));
   startBeat();   // バトル開始でビート再生（クリック=ユーザー操作なので自動再生ブロックに掛からない）
+
+  if (engineSel.value === 'claude') {
+    setGenerating(true);
+    try{ await renderBattleClaude(aId, bId, bars); }
+    finally{ setGenerating(false); }
+    return;
+  }
 
   await corpusReady;
   if(!CORPUS){ showStage(`<div class="cheer" style="animation-delay:0s">歌詞の材料を読めませんでした。サーバー経由で開いてください。</div>`); return; }
@@ -455,7 +582,7 @@ async function renderBattle(){
   });
   html += `<div class="drop">🎤 …mic drop.</div>`;
   const flavor = battleFlavor(cb, aId, bId, seed);
-  if(flavor) html += `<div class="cheer">🍷 今宵の一杯は「${flavor}」で乾杯</div>`;
+  if(flavor) html += `<div class="cheer">今宵の一杯は「${flavor}」で乾杯</div>`;
   showStage(html);
 }
 
@@ -520,7 +647,7 @@ function refreshSel(){
     if(i===0){ el.classList.add('sel-a'); el.insertAdjacentHTML('beforeend','<span class="badge a">赤</span>'); }
     if(i===1){ el.classList.add('sel-b'); el.insertAdjacentHTML('beforeend','<span class="badge b">青</span>'); }
   });
-  go.disabled = selected.length!==2;
+  go.disabled = selected.length!==2 || _generating;
   if(selected.length===2){
     const [a,b]=selected;
     selHint.innerHTML = `<b style="color:var(--red)">${FIGHTERS[a].name}</b> × <b style="color:var(--blue)">${FIGHTERS[b].name}</b> ── 準備OK！`;
@@ -533,6 +660,13 @@ go.onclick = renderBattle;
 document.getElementById('regen').onclick = renderBattle;
 document.getElementById('swap').onclick = ()=>{ selected.reverse(); refreshSel(); renderBattle(); };
 document.getElementById('reset').onclick = ()=>{ stopBeat(); stage.style.display='none'; window.scrollTo({top:0,behavior:'smooth'}); };
+if (!LIVE_API_URL) { const o = engineSel.querySelector('option[value="claude"]'); if (o) o.remove(); }
+engineSel.onchange = applyEngine;
+applyEngine();
+// お題を復元・保存（バトル間で使い回せるように）
+{ const th=document.getElementById('battleTheme');
+  if(th){ try{ th.value = localStorage.getItem(THEME_KEY) || ''; }catch(e){}
+          th.oninput = () => { try{ localStorage.setItem(THEME_KEY, th.value); }catch(e){} }; } }
 
 // ---- ビートエンジン：Web Audioで手続き生成（オフライン・無依存）。定番のラップビートをプリセットから選択 ----
 //   16ステップのパターン(kick/snare/hat/bass)をBPM＋スイングで並べてループ。lookaheadスケジューラで安定再生。
